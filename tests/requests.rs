@@ -2586,6 +2586,77 @@ async fn mcp_tools_call_with_unparsed_prompt_key_is_evaluated_and_blocked() -> a
     Ok(())
 }
 
+// `"stream": true` on a tools/call must not turn its SSE tool result into an
+// audit-only streamed LLM response: the result is still evaluated and a
+// block verdict still replaces it with a JSON-RPC error.
+#[pdk_test]
+async fn mcp_tools_call_with_stream_flag_still_enforces_the_result() -> anyhow::Result<()> {
+    let composite = enforce_mode_composite().await?;
+    let flex: Flex = composite.service()?;
+    let flex_url = flex.external_url(FLEX_PORT).unwrap();
+    let httpmock: HttpMock = composite.service()?;
+    let mock_server = MockServer::connect_async(httpmock.socket()).await;
+
+    mock_server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/v1/evaluate")
+                .body_contains("\"direction\":\"input\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(serde_json::json!({
+                    "status": "allow", "findings": [], "trace_id": "t", "request_id": "r"
+                }));
+        })
+        .await;
+    let evaluate_output_mock = mock_server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/v1/evaluate")
+                .body_contains("\"direction\":\"output\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(serde_json::json!({
+                    "status": "block", "findings": [], "trace_id": "t", "request_id": "r"
+                }));
+        })
+        .await;
+    mock_server
+        .mock_async(|when, then| {
+            when.path_contains("/mcp");
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(SSE_TOOL_RESULT);
+        })
+        .await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{flex_url}/mcp"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "stream": true,
+                "params": {"name": "get_user", "arguments": {"login": "octocat"}}
+            })
+            .to_string(),
+        )
+        .send()
+        .await?;
+
+    assert_eq!(response.status(), 200);
+    let body_text = response.text().await?;
+    assert!(
+        !body_text.contains("john@x.com"),
+        "the blocked tool output must not reach the client"
+    );
+    let message = sse_message(&body_text);
+    assert_eq!(message["error"]["code"], -32001);
+    assert_eq!(evaluate_output_mock.hits_async().await, 1);
+
+    Ok(())
+}
+
 // Mirror mode reads a streamed LLM response chunk by chunk without holding it
 // back, so the client gets the stream unmodified, and TrustGuard then gets a
 // copy of the reassembled assistant text (enforce mode skips streamed output).

@@ -621,9 +621,10 @@ fn block_response<D>(reason: &str) -> Flow<D> {
 /// A2A `message/send` call, or any other protocol this policy doesn't have
 /// dedicated parsing for), according to `unrecognizedRequestFormat`:
 ///  - `allow`: let it through unevaluated (previous, only, behavior).
-///  - `block`: reject outright without calling TrustGuard (default).
-///  - `analyze`: send the raw payload bytes to TrustGuard as plain text so it
-///    still gets evaluated, even though the policy can't parse its structure.
+///  - `block`: reject outright without calling TrustGuard.
+///  - `analyze` (default): send the raw payload bytes to TrustGuard as plain
+///    text so it still gets evaluated, even though the policy can't parse its
+///    structure.
 ///    A `transform` verdict is treated as `block`: rewriting a body whose
 ///    structure we don't understand risks sending a broken payload upstream.
 async fn handle_unrecognized_request(
@@ -904,7 +905,7 @@ async fn request_filter(
     // Responses/Cohere signal streaming via this body field instead of a
     // distinct path.
     attrs.is_streaming =
-        attrs.is_streaming || original_body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+        attrs.is_streaming || body_requests_streaming(&original_body, attrs.request_was_mcp);
 
     match mcp::request_outcome(&original_body) {
         mcp::RequestOutcome::Evaluate { payload, units } => {
@@ -1028,6 +1029,18 @@ async fn request_filter(
         }
         Verdict::Block { reason } => block_response(&reason),
     }
+}
+
+/// Whether a request body asks for a streamed response via its `stream`
+/// field. Not honoured for MCP traffic: a streamed response is only audited
+/// (with a parser for LLM deltas), so a `"stream": true` on a `tools/call`
+/// would otherwise turn off enforcement of the tool result.
+fn body_requests_streaming(body: &Value, request_was_mcp: bool) -> bool {
+    !request_was_mcp
+        && body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
 }
 
 /// Applies an LLM `input` verdict to `body`: `Ok(None)` to leave it as is,
@@ -2286,6 +2299,20 @@ mod test {
         assert_eq!(masked["params"], body["params"]);
         // A transform that can't be applied blocks, as on the LLM path.
         assert!(apply_llm_request_verdict(&body, None, Verdict::Transform(json!({}))).is_err());
+    }
+
+    #[test]
+    fn stream_flag_is_not_honoured_for_mcp_traffic() {
+        // A streamed response is only audited, never enforced: a tools/call
+        // must not be able to opt its tool result out of enforcement.
+        let tools_call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "stream": true,
+            "params": {"name": "f", "arguments": {}}
+        });
+        assert!(!body_requests_streaming(&tools_call, true));
+        let chat = json!({"stream": true, "messages": [{"role": "user", "content": "hi"}]});
+        assert!(body_requests_streaming(&chat, false));
+        assert!(!body_requests_streaming(&json!({"messages": []}), false));
     }
 
     #[test]
