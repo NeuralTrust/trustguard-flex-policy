@@ -56,10 +56,11 @@ const LLM_REQUEST_FIELDS: [&str; 6] = [
     "toolConfig",
 ];
 
-/// Whether a request body also has an LLM shape. Such a body is not passed
-/// through as an unevaluated MCP control message: an LLM backend ignores the
-/// extra JSON-RPC fields and answers the prompt, so it must be evaluated.
-fn has_llm_shape(body: &Value) -> bool {
+/// Whether a request body also has an LLM shape. An LLM backend ignores the
+/// extra JSON-RPC fields and answers the prompt, so such a body is never
+/// passed through as an unevaluated MCP control message, and on a
+/// `tools/call` its prompt is evaluated as well as the tool arguments.
+pub(crate) fn has_llm_shape(body: &Value) -> bool {
     LLM_REQUEST_FIELDS
         .iter()
         .any(|field| body.get(field).is_some())
