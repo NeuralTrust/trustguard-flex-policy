@@ -43,6 +43,24 @@ pub(crate) fn is_mcp_envelope(body: &Value) -> bool {
     body.get("jsonrpc").is_some()
 }
 
+/// The only top-level members of a JSON-RPC 2.0 request.
+const JSON_RPC_REQUEST_FIELDS: [&str; 4] = ["jsonrpc", "id", "method", "params"];
+
+/// Whether a request body is nothing but a JSON-RPC envelope: every
+/// top-level key is `jsonrpc`/`id`/`method`/`params` (exact match). Any other
+/// key (`messages`, `message`, `inputs`, `Messages`, ...) may be what an LLM
+/// backend reads while ignoring the envelope, so such a body is never passed
+/// through as an unevaluated MCP control message, and on a `tools/call` the
+/// rest of the body is evaluated as well as the tool arguments.
+pub(crate) fn is_pure_envelope(body: &Value) -> bool {
+    match body.as_object() {
+        Some(map) => map
+            .keys()
+            .all(|key| JSON_RPC_REQUEST_FIELDS.contains(&key.as_str())),
+        None => false,
+    }
+}
+
 /// Whether `method` is defined by the MCP specification (a request or a
 /// notification). Tells MCP protocol traffic apart from other JSON-RPC
 /// protocols such as A2A (`message/send`, ...), which keep the generic
@@ -72,13 +90,15 @@ pub(crate) fn is_mcp_method(method: &str) -> bool {
 }
 
 /// The MCP method of a JSON-RPC request body, if it is one (see
-/// [`is_mcp_method`]).
+/// [`is_mcp_method`]). A method other than `tools/call` on a body that isn't
+/// a pure JSON-RPC envelope (see [`is_pure_envelope`]) doesn't count, so that
+/// body falls through to the LLM path instead of passing unevaluated.
 pub(crate) fn mcp_method(body: &Value) -> Option<String> {
     if !is_mcp_envelope(body) {
         return None;
     }
     let method = body.get("method")?.as_str()?;
-    if is_mcp_method(method) {
+    if is_mcp_method(method) && (method == "tools/call" || is_pure_envelope(body)) {
         Some(method.to_string())
     } else {
         None
@@ -692,6 +712,81 @@ mod test {
         }
         assert!(mcp_method(&json!({"method":"initialize"})).is_none(), "not a JSON-RPC envelope");
         assert!(mcp_method(&json!({"jsonrpc":"2.0","id":1,"result":{}})).is_none(), "a response, not a request");
+    }
+
+    #[test]
+    fn llm_shaped_body_with_json_rpc_fields_is_not_mcp() {
+        // An LLM backend ignores `jsonrpc`/`method`, so adding them to a chat
+        // body must not turn it into an unevaluated MCP control message.
+        for (field, value) in [
+            ("messages", json!([{"role":"user","content":"hi"}])),
+            ("contents", json!([{"role":"user","parts":[{"text":"hi"}]}])),
+            ("input", json!("hi")),
+            ("prompt", json!("hi")),
+            ("system", json!("hi")),
+            ("toolConfig", json!({})),
+            // Other backends' prompt fields, and keys some backends match
+            // case-insensitively: anything outside the envelope counts.
+            ("message", json!("hi")),
+            ("inputs", json!("hi")),
+            ("inputText", json!("hi")),
+            ("instructions", json!("hi")),
+            ("Messages", json!([{"role":"user","content":"hi"}])),
+            ("Method", json!("x")),
+        ] {
+            for method in [
+                "ping",
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "resources/read",
+            ] {
+                let mut body = json!({"jsonrpc":"2.0","id":1,"method":method});
+                body[field] = value.clone();
+                assert!(!is_pure_envelope(&body), "{} + {}", field, method);
+                assert!(mcp_method(&body).is_none(), "{} + {}", field, method);
+            }
+        }
+    }
+
+    #[test]
+    fn is_pure_envelope_accepts_only_json_rpc_request_members() {
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+        assert!(is_pure_envelope(&ping));
+        let notification =
+            json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}});
+        assert!(is_pure_envelope(&notification));
+        let with_model = json!({"jsonrpc":"2.0","method":"ping","model":"x"});
+        assert!(!is_pure_envelope(&with_model));
+        let batch = json!([{"jsonrpc":"2.0","method":"ping"}]);
+        assert!(!is_pure_envelope(&batch));
+    }
+
+    #[test]
+    fn pure_mcp_messages_keep_their_handling() {
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+        assert_eq!(mcp_method(&ping).as_deref(), Some("ping"));
+        assert!(matches!(request_outcome(&ping), RequestOutcome::Ignored));
+        // MCP arguments live under `params`, so a tool argument named like an
+        // LLM field doesn't count.
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"f","arguments":{"messages":"hi","input":"x"}}});
+        assert_eq!(mcp_method(&call).as_deref(), Some("tools/call"));
+        assert!(matches!(
+            request_outcome(&call),
+            RequestOutcome::Evaluate { .. }
+        ));
+        // A tools/call keeps its MCP evaluation of the tool arguments.
+        let mut call_with_messages = call.clone();
+        call_with_messages["messages"] = json!([{"role":"user","content":"hi"}]);
+        assert_eq!(
+            mcp_method(&call_with_messages).as_deref(),
+            Some("tools/call")
+        );
+        assert!(matches!(
+            request_outcome(&call_with_messages),
+            RequestOutcome::Evaluate { .. }
+        ));
     }
 
     #[test]
