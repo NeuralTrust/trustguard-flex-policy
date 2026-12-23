@@ -23,6 +23,10 @@ use crate::formats::{
 };
 use crate::generated::config::Config;
 
+/// Names the sender in `attributes.source.application`, so TrustGuard can tell
+/// this policy's requests from any other caller's.
+const SOURCE_APPLICATION: &str = "mulesoft-flex-gateway";
+
 const PROTOCOL_LLM: &str = "llm";
 const PROTOCOL_MCP: &str = "mcp";
 
@@ -421,8 +425,11 @@ fn build_evaluate_request_body(
     model_name: Option<&str>,
     attrs: &RequestAttrs,
 ) -> Value {
-    // `content_type` is always sent, regardless of provider/model.
-    let mut attributes = json!({ "content_type": "application/json" });
+    // `content_type` and `source` are always sent, regardless of provider/model.
+    let mut attributes = json!({
+        "content_type": "application/json",
+        "source": { "application": SOURCE_APPLICATION },
+    });
     if model_name.is_some() || attrs.provider_name.is_some() {
         attributes["model"] = json!({
             "name": model_name,
@@ -2042,7 +2049,7 @@ mod test {
     }
 
     #[test]
-    fn build_evaluate_request_body_always_sends_content_type() {
+    fn build_evaluate_request_body_always_sends_content_type_and_source() {
         let ctx = PolicyContext { config: test_config(), consumer_id: None };
         let body = build_evaluate_request_body(
             &ctx,
@@ -2053,6 +2060,7 @@ mod test {
             &RequestAttrs::default(),
         );
         assert_eq!(body["attributes"]["content_type"], "application/json");
+        assert_eq!(body["attributes"]["source"]["application"], "mulesoft-flex-gateway");
         assert_eq!(body["protocol"], "llm");
     }
 
