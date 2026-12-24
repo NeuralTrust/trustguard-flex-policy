@@ -77,8 +77,8 @@ spec:
       enum:
         - block
         - allow
-      default: block
-      description: How to handle an "ask" verdict on the request phase, since the gateway has no interactive UI to confirm.
+      default: allow
+      description: How to handle an "ask" verdict on the request phase. The gateway has no interactive UI to confirm, so by default the request goes on.
     unrecognizedRequestFormat:
       type: string
       enum:
