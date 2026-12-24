@@ -596,16 +596,11 @@ fn decide(eval: Result<EvaluateResponse, String>, config: &Config, is_input: boo
         "block" => Verdict::Block {
             reason: "blocked by trustguard policy".to_string(),
         },
-        "ask" if is_input => {
-            if config.ask_behavior.as_deref() == Some("allow") {
-                Verdict::Continue
-            } else {
-                Verdict::Block {
-                    reason: "confirmation required (ask) - blocked by gateway config".to_string(),
-                }
-            }
-        }
-        "transform" => match eval.transformed_payload {
+        "ask" if is_input && config.ask_behavior.as_deref() == Some("block") => Verdict::Block {
+            reason: "confirmation required (ask) - blocked by gateway config".to_string(),
+        },
+        // The gateway has no one to ask, so an ask goes on, with what another policy masked.
+        "ask" | "transform" => match eval.transformed_payload {
             Some(payload) => Verdict::Transform(payload),
             None => Verdict::Continue,
         },
@@ -1521,6 +1516,30 @@ async fn configure(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn verdict(ask_behavior: Option<&str>, transformed: Option<Value>, is_input: bool) -> Verdict {
+        let config = Config {
+            ask_behavior: ask_behavior.map(str::to_string),
+            ..test_config()
+        };
+        let eval = serde_json::from_value(json!({ "status": "ask", "transformed_payload": transformed }))
+            .expect("a valid response");
+        decide(Ok(eval), &config, is_input)
+    }
+
+    #[test]
+    fn ask_goes_on_unless_configured_to_block() {
+        assert!(matches!(verdict(None, None, true), Verdict::Continue));
+        assert!(matches!(verdict(Some("allow"), None, true), Verdict::Continue));
+        assert!(matches!(verdict(Some("block"), None, true), Verdict::Block { .. }));
+        assert!(matches!(verdict(Some("block"), None, false), Verdict::Continue));
+    }
+
+    #[test]
+    fn ask_that_goes_on_keeps_the_mask() {
+        let masked = json!({ "input": "[MASKED]" });
+        assert!(matches!(verdict(None, Some(masked.clone()), true), Verdict::Transform(p) if p == masked));
+    }
 
     #[test]
     fn redistribute_maps_lines_back_per_segment() {

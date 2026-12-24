@@ -20,7 +20,7 @@ In `enforce` mode, TrustGuard's verdict (`status`) drives what the policy does n
 | `allow` / `report` | Traffic passes through unchanged |
 | `block` | **Input:** the request is rejected with a `403` and never reaches the model. **Output:** the response body is replaced with an `{"error": ...}` JSON so it never reaches the client, but the response keeps the upstream's status code (typically `200`). MCP responses delivered as SSE get a JSON-RPC error event instead (see [MCP](#mcp-protocol-mcp)) |
 | `transform` | The body is rewritten with TrustGuard's `transformed_payload` (e.g. masked PII) before continuing |
-| `ask` (input only) | Configurable — the gateway has no interactive UI, so `askBehavior` decides `block` or `allow` |
+| `ask` (input only) | Configurable — the gateway has no interactive UI, so the request goes on unless `askBehavior` is `block` |
 
 If TrustGuard itself is unreachable or errors out, `failMode` decides whether to fail closed (block, safer) or open (let traffic through).
 
@@ -100,7 +100,7 @@ See **[DEPLOYMENT.md](DEPLOYMENT.md)** for the full, step-by-step guide: prerequ
 | `evaluateResponse` | No | `true` | Set to `false` to only evaluate the request, not the model's response. Streamed (SSE) LLM responses are only ever audited after they've been delivered, never blocked or masked, in either mode; set this to `false` to skip that audit too. WebSocket connections are never evaluated — see [Streaming and WebSocket traffic](#streaming-and-websocket-traffic--limitations) |
 | `timeoutMs` | No | `2000` | Timeout for calls to TrustGuard |
 | `failMode` | No | `closed` | `closed` blocks on TrustGuard failure (recommended for production), `open` lets traffic through |
-| `askBehavior` | No | `block` | How to handle an `ask` verdict on the request phase |
+| `askBehavior` | No | `allow` | How to handle an `ask` verdict on the request phase |
 | `unrecognizedRequestFormat` | No | `analyze` | How to handle a request shape the policy can't parse (`block`, `allow`, or `analyze` — send the raw payload as text to TrustGuard). Applies to any body that isn't one of the supported LLM formats or MCP |
 | `unrecognizedResponseFormat` | No | `analyze` | Response-side equivalent of `unrecognizedRequestFormat` |
 
