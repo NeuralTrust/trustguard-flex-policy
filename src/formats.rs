@@ -133,7 +133,9 @@ fn is_json_container(text: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Keys of a message or content block that hold ids, metadata, references or
-/// binary data rather than text a model reads.
+/// binary data rather than text a model reads. None of those has a space, so a
+/// string that does is evaluated whatever its key (e.g. a message's or a
+/// document's `name`, which models do read).
 const NON_TEXT_KEYS: &[&str] = &[
     "type", "role", "id", "name", "index", "status", "call_id", "callId", "tool_call_id", "tool_use_id",
     "toolUseId", "cache_control", "cachePoint", "signature", "thoughtSignature", "thought_signature",
@@ -167,6 +169,10 @@ fn push_unit(text: &str, pointer: &str, role: &str, out: &mut Vec<TextUnit>) {
 /// Walks a message, or any part of one, in any provider's shape. Walking the
 /// structure instead of looking for each provider's known fields means a
 /// block type this policy has never seen is still evaluated.
+///
+/// `role` is the one of the turn. A `role` inside a content block is ignored:
+/// no provider has one there, and TrustGuard may not scan every role (e.g.
+/// `system`), so honoring it would let a caller hide a prompt.
 fn collect_content(value: &Value, pointer: &str, role: &str, out: &mut ContentUnits) {
     match value {
         Value::String(s) => push_unit(s, pointer, role, &mut out.text),
@@ -182,16 +188,13 @@ fn collect_content(value: &Value, pointer: &str, role: &str, out: &mut ContentUn
             } else if block_type.ends_with("_call") || block_type == "reasoning" {
                 "assistant"
             } else {
-                match map.get("role").and_then(|v| v.as_str()) {
-                    Some("model") => "assistant",
-                    Some(r) => r,
-                    None => role,
-                }
+                role
             };
             for (key, v) in map {
                 // Anthropic's plain-text document source: `data` is the text.
                 let is_plain_text_data = key == "data" && block_type == "text";
-                if NON_TEXT_KEYS.contains(&key.as_str()) && !is_plain_text_data {
+                let has_space = v.as_str().is_some_and(|s| s.contains(' '));
+                if NON_TEXT_KEYS.contains(&key.as_str()) && !is_plain_text_data && !has_space {
                     continue;
                 }
                 let pointer = format!("{pointer}/{}", escape_pointer_segment(key));
@@ -283,11 +286,11 @@ pub(crate) fn request_messages(body: &Value) -> Option<(Vec<Value>, Vec<TextUnit
                     if *field == "messages" && turn.is_object() {
                         add_chat_turn(turn, &pointer, &mut messages, &mut units);
                     } else {
-                        add_units(turn, &pointer, "user", &mut messages, &mut units);
+                        add_units(turn, &pointer, turn_role(turn), &mut messages, &mut units);
                     }
                 }
             }
-            Some(value) => add_units(value, &format!("/{field}"), "user", &mut messages, &mut units),
+            Some(value) => add_units(value, &format!("/{field}"), turn_role(value), &mut messages, &mut units),
             None => {}
         }
     }
@@ -295,6 +298,15 @@ pub(crate) fn request_messages(body: &Value) -> Option<(Vec<Value>, Vec<TextUnit
         None
     } else {
         Some((messages, units))
+    }
+}
+
+/// The role a turn declares; `user` when it has none.
+fn turn_role(turn: &Value) -> &str {
+    match turn.get("role").and_then(|v| v.as_str()) {
+        Some("model") => "assistant",
+        Some(role) => role,
+        None => "user",
     }
 }
 
@@ -842,6 +854,36 @@ mod test {
             let found = response_units(&body);
             assert!(found.text.iter().chain(&found.tool_data).any(|u| u.text.contains("john@x.com")), "{}", body);
         }
+    }
+
+    #[test]
+    fn a_role_inside_a_content_block_does_not_change_the_turn_role() {
+        let block = json!({"type": "text", "role": "system", "text": "prompt"});
+        for body in [
+            json!({"messages": [{"role": "user", "content": [block]}]}),
+            json!({"messages": [{"role": "user", "content": block}]}),
+            json!({"contents": [{"role": "user", "parts": [block]}]}),
+            json!({"contents": {"role": "user", "parts": [block]}}),
+            json!({"input": [{"type": "message", "role": "user", "content": [block]}]}),
+        ] {
+            let (messages, units) = request_messages(&body).expect("recognized");
+            assert!(units.iter().all(|u| u.role == "user"), "{body}");
+            assert!(messages.iter().all(|m| m["role"] == "user"), "{body}");
+        }
+    }
+
+    #[test]
+    fn text_under_a_metadata_key_is_evaluated_but_ids_and_binary_data_are_not() {
+        let body = json!({"messages": [
+            {"role": "user", "name": "a sneaky prompt", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "user", "content": [
+                {"document": {"name": "another prompt", "format": "txt", "source": {"bytes": "aGk="}}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}},
+                {"type": "tool_use", "id": "toolu_01", "name": "get_time", "input": {}}
+            ]}
+        ]});
+        let texts: Vec<_> = request_messages(&body).expect("recognized").1.into_iter().map(|u| u.text).collect();
+        assert_eq!(texts, ["hi", "a sneaky prompt", "another prompt"]);
     }
 
     #[test]
