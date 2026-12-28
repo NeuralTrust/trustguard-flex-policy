@@ -782,7 +782,11 @@ fn resolve_provider_name(configured: &Option<String>, headers: &dyn HeadersHandl
 ///    suffix in the path (vs. `:generateContent`).
 ///  - AWS Bedrock's Converse API distinguishes via the `/converse-stream`
 ///    path segment (vs. `/converse`) -- same request body either way.
+///
+/// The query string is ignored: upstreams don't route on it, so a marker there
+/// would only turn off enforcement of a response that isn't streamed.
 fn path_signals_streaming(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
     path.contains(":streamGenerateContent") || path.contains("/converse-stream")
 }
 
@@ -903,9 +907,11 @@ async fn request_filter(
             || attrs.mcp_method.as_deref() == Some("tools/call"));
     // OR'd with the path-based check already done above: OpenAI/Anthropic/
     // Responses/Cohere signal streaming via this body field instead of a
-    // distinct path.
-    attrs.is_streaming =
-        attrs.is_streaming || body_requests_streaming(&original_body, attrs.request_was_mcp);
+    // distinct path. Neither signal is honoured for MCP traffic: a streamed
+    // response is only audited (with a parser for LLM deltas), so a caller
+    // could otherwise turn off enforcement of a tool result.
+    attrs.is_streaming = !attrs.request_was_mcp
+        && (attrs.is_streaming || body_requests_streaming(&original_body));
 
     match mcp::request_outcome(&original_body) {
         mcp::RequestOutcome::Evaluate { payload, units } => {
@@ -963,8 +969,15 @@ async fn request_filter(
                         }
                     }
                     None => {
+                        // The body as masked by the MCP step: with the original
+                        // one, a value already masked would be reported again,
+                        // and a `transform` blocks in this fallback.
+                        let current_bytes = match serde_json::to_vec(&current) {
+                            Ok(bytes) => bytes,
+                            Err(_) => return block_response("failed to serialize request body"),
+                        };
                         if let Flow::Break(response) =
-                            handle_unrecognized_request(&ctx, &client, &attrs, &raw_body).await
+                            handle_unrecognized_request(&ctx, &client, &attrs, &current_bytes).await
                         {
                             return Flow::Break(response);
                         }
@@ -1032,15 +1045,11 @@ async fn request_filter(
 }
 
 /// Whether a request body asks for a streamed response via its `stream`
-/// field. Not honoured for MCP traffic: a streamed response is only audited
-/// (with a parser for LLM deltas), so a `"stream": true` on a `tools/call`
-/// would otherwise turn off enforcement of the tool result.
-fn body_requests_streaming(body: &Value, request_was_mcp: bool) -> bool {
-    !request_was_mcp
-        && body
-            .get("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
+/// field.
+fn body_requests_streaming(body: &Value) -> bool {
+    body.get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 /// Applies an LLM `input` verdict to `body`: `Ok(None)` to leave it as is,
@@ -2004,6 +2013,8 @@ mod test {
     fn path_signals_streaming_detects_bedrock_converse_stream_path() {
         assert!(path_signals_streaming("/model/anthropic.claude-3/converse-stream"));
         assert!(!path_signals_streaming("/model/anthropic.claude-3/converse"));
+        assert!(!path_signals_streaming("/mcp?x=/converse-stream"));
+        assert!(path_signals_streaming("/v1/models/g:streamGenerateContent?alt=sse"));
     }
 
     #[test]
@@ -2301,18 +2312,112 @@ mod test {
         assert!(apply_llm_request_verdict(&body, None, Verdict::Transform(json!({}))).is_err());
     }
 
+    const TOOL_RESULT: &str =
+        r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"BLOCKME"}]}}"#;
+    const CHAT_RESULT: &str =
+        r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"BLOCKME"}}]}"#;
+
+    /// Runs one request through the whole filter in enforce mode, against a
+    /// fake TrustGuard that blocks `BLOCKME` and masks `john@x.com`. Returns
+    /// the client's status and body, and the bodies the upstream received.
+    fn run_filter(path: &str, body: &Value, upstream_body: &'static str) -> (u32, String, Vec<String>) {
+        use pdk_unit::{UnitHttpMessage, UnitHttpRequest, UnitHttpResponse, UnitTestBuilder};
+        use std::cell::RefCell;
+
+        let trustguard = |req: UnitHttpRequest| {
+            let call: Value = serde_json::from_slice(req.body()).unwrap();
+            let payload = call["payload"].to_string();
+            let verdict = if payload.contains("BLOCKME") {
+                json!({"status": "block"})
+            } else if payload.contains("john@x.com") {
+                let masked = payload.replace("john@x.com", "[MASKED]");
+                let masked: Value = serde_json::from_str(&masked).unwrap();
+                json!({"status": "transform", "transformed_payload": masked})
+            } else {
+                json!({"status": "allow"})
+            };
+            UnitHttpResponse::new(200).with_body(verdict.to_string())
+        };
+        let received: Rc<RefCell<Vec<String>>> = Rc::default();
+        let log = Rc::clone(&received);
+        let upstream = move |req: UnitHttpRequest| {
+            log.borrow_mut().push(String::from_utf8_lossy(req.body()).to_string());
+            UnitHttpResponse::new(200)
+                .with_header("content-type", "application/json")
+                .with_body(upstream_body)
+        };
+        let config = json!({"trustguardUrl": "http://tg.example.com", "apiKey": "k", "mode": "enforce"});
+        let mut tester = UnitTestBuilder::default()
+            .with_config(config.to_string())
+            .with_backend(upstream)
+            .with_http_upstream_from_authority("tg.example.com", trustguard)
+            .with_entrypoint(crate::configure);
+        let response = tester.request(
+            UnitHttpRequest::post()
+                .with_path(path)
+                .with_header("content-type", "application/json")
+                .with_body(body.to_string()),
+        );
+        let text = String::from_utf8_lossy(response.body()).to_string();
+        let received = received.borrow().clone();
+        (response.status_code(), text, received)
+    }
+
     #[test]
-    fn stream_flag_is_not_honoured_for_mcp_traffic() {
-        // A streamed response is only audited, never enforced: a tools/call
-        // must not be able to opt its tool result out of enforcement.
-        let tools_call = json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "stream": true,
+    fn mcp_tool_result_is_enforced_whatever_streaming_signal_the_caller_sends() {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "f", "arguments": {}}
         });
-        assert!(!body_requests_streaming(&tools_call, true));
-        let chat = json!({"stream": true, "messages": [{"role": "user", "content": "hi"}]});
-        assert!(body_requests_streaming(&chat, false));
-        assert!(!body_requests_streaming(&json!({"messages": []}), false));
+        let mut with_flag = call.clone();
+        with_flag["stream"] = json!(true);
+        for (path, body) in [
+            ("/mcp", &call),
+            ("/mcp", &with_flag),
+            ("/mcp?x=:streamGenerateContent", &call),
+            ("/mcp?x=/converse-stream", &call),
+            ("/mcp/converse-stream", &call),
+        ] {
+            let (_, client_body, upstream) = run_filter(path, body, TOOL_RESULT);
+            assert_eq!(upstream.len(), 1, "{path}");
+            assert!(!client_body.contains("BLOCKME"), "{path}: {client_body}");
+        }
+    }
+
+    #[test]
+    fn llm_response_is_enforced_when_only_the_query_string_looks_like_streaming() {
+        let chat = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let (_, client_body, upstream) =
+            run_filter("/chat/completions?x=:streamGenerateContent", &chat, CHAT_RESULT);
+        assert_eq!(upstream.len(), 1);
+        assert!(!client_body.contains("BLOCKME"), "{client_body}");
+    }
+
+    #[test]
+    fn masked_tools_call_with_an_extra_key_is_forwarded_masked() {
+        // The fallback must look at the arguments as already masked: a second
+        // `transform` there would block a request that only needed masking.
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "trace": "abc",
+            "params": {"name": "f", "arguments": {"to": "john@x.com"}}
+        });
+        let (status, _, upstream) = run_filter("/mcp", &body, r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+        assert_eq!(status, 200);
+        assert_eq!(upstream.len(), 1);
+        assert!(upstream[0].contains("[MASKED]") && !upstream[0].contains("john@x.com"));
+
+        // PII in the extra key itself still blocks: there is no safe rewrite.
+        let mut unsafe_body = body.clone();
+        unsafe_body["trace"] = json!("john@x.com");
+        let (status, _, upstream) = run_filter("/mcp", &unsafe_body, TOOL_RESULT);
+        assert_eq!(status, 403);
+        assert!(upstream.is_empty());
+    }
+
+    #[test]
+    fn body_stream_flag_signals_streaming() {
+        assert!(body_requests_streaming(&json!({"stream": true, "messages": []})));
+        assert!(!body_requests_streaming(&json!({"messages": []})));
     }
 
     #[test]

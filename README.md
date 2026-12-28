@@ -74,6 +74,8 @@ A request counts as streaming when any of these is true:
 - The path contains `:streamGenerateContent` (Gemini / Vertex).
 - The path contains `/converse-stream` (AWS Bedrock Converse).
 
+The query string is ignored, and neither signal counts for MCP traffic: an MCP `tools/call` result is always evaluated as described in the table above.
+
 What this means in practice:
 
 - In `enforce` mode, `evaluateResponse: true` does **not** protect streamed output: it's audited (TrustGuard logs what it finds), but never blocked or masked, and `failMode` doesn't apply to the audit copy, which is sent fire-and-forget. Any client that can send `"stream": true` (when the upstream accepts it) gets a response that hasn't been masked. If you need output guardrails, make sure the upstream/API doesn't allow streaming, or enforce that elsewhere in the policy chain.
