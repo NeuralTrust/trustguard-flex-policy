@@ -18,7 +18,7 @@
 
 use serde_json::{json, Value};
 
-use crate::formats::{redistribute_units, TextUnit};
+use crate::formats::{collect_string_leaves, redistribute_units, TextUnit};
 
 pub(crate) enum RequestOutcome {
     /// Not a JSON-RPC envelope at all (no `jsonrpc` field) -- fall through to
@@ -131,7 +131,7 @@ pub(crate) fn request_outcome(body: &Value) -> RequestOutcome {
         }
     }
     if let Some(args) = body.pointer("/params/arguments") {
-        collect_string_leaf_units(args, "/params/arguments", &mut units);
+        collect_string_leaves(args, "/params/arguments", "tool", &mut units);
     }
 
     let id = body.get("id").cloned().unwrap_or_else(|| json!(1));
@@ -179,7 +179,7 @@ pub(crate) fn response_outcome(body: &Value) -> ResponseOutcome {
         }
     }
     if let Some(structured) = result.get("structuredContent") {
-        collect_string_leaf_units(structured, "/result/structuredContent", &mut units);
+        collect_string_leaves(structured, "/result/structuredContent", "tool", &mut units);
     }
 
     let is_tools_list = result
@@ -194,41 +194,6 @@ pub(crate) fn response_outcome(body: &Value) -> ResponseOutcome {
     let id = body.get("id").cloned().unwrap_or_else(|| json!(1));
     let payload = json!({ "jsonrpc": "2.0", "id": id, "result": result.clone() });
     ResponseOutcome::Evaluate { payload, units }
-}
-
-/// Recursively walks a JSON value and appends one `TextUnit` per non-empty
-/// string leaf, with a JSON Pointer built from `base` plus the path walked
-/// (object keys RFC-6901-escaped). Object key order follows `serde_json`'s
-/// default `Map` (a `BTreeMap` -- this crate does not enable the
-/// `preserve_order` feature), i.e. sorted, so the flattened text is
-/// deterministic.
-fn collect_string_leaf_units(value: &Value, base: &str, units: &mut Vec<TextUnit>) {
-    match value {
-        Value::String(s) => {
-            if !s.trim().is_empty() {
-                units.push(TextUnit {
-                    role: "tool".to_string(),
-                    pointer: base.to_string(),
-                    text: s.clone(),
-                });
-            }
-        }
-        Value::Object(map) => {
-            for (key, v) in map.iter() {
-                collect_string_leaf_units(v, &format!("{base}/{}", escape_pointer_segment(key)), units);
-            }
-        }
-        Value::Array(arr) => {
-            for (i, v) in arr.iter().enumerate() {
-                collect_string_leaf_units(v, &format!("{base}/{i}"), units);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn escape_pointer_segment(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
 }
 
 // ---------------------------------------------------------------------------

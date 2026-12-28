@@ -37,7 +37,9 @@ For where to place it in the API's policy chain, see [Policy order in the chain]
 
 ### LLM providers understood structurally (`protocol: "llm"`)
 
-The policy recognizes every common LLM provider wire format and normalizes it to the same canonical `{"messages":[...], "tools":[...]}` shape before calling TrustGuard, regardless of which one matched: **OpenAI Chat Completions** (and its wire-compatible siblings Azure/Groq/DeepSeek/XAI/Cerebras/OpenRouter/Mistral), **Anthropic Messages**, **Google Gemini/Vertex**, **AWS Bedrock** (Converse API), the **OpenAI Responses API**, and **Cohere**. A `transform` (DLP masking) verdict is spliced back into the *native* body at the exact field it came from, so tool-call blocks in the same message (e.g. Anthropic `tool_use`, Bedrock `toolUse`) are left untouched by a rewrite that only touches text.
+The policy recognizes every common LLM provider wire format and normalizes it to the same canonical `{"messages":[...], "tools":[...]}` shape before calling TrustGuard, regardless of which one matched: **OpenAI Chat Completions** (and its wire-compatible siblings Azure/Groq/DeepSeek/XAI/Cerebras/OpenRouter/Mistral), **Anthropic Messages**, **Google Gemini/Vertex**, **AWS Bedrock** (Converse API), the **OpenAI Responses API**, and **Cohere**. A `transform` (DLP masking) verdict is spliced back into the *native* body at the exact field it came from, so the rest of the body keeps its structure.
+
+All the text a model reads is evaluated, and masked in place if needed: string content and content blocks, system prompts, tool-call arguments and tool results, in every turn of the history. On the response, every alternative (`choices[]`/`candidates[]`) and its tool-call arguments. If a mask would leave JSON-encoded tool arguments unparseable (e.g. a masked number), the request or response is blocked instead. Ids, URLs and binary data (images, audio, base64 files) are not evaluated. The policy doesn't guess a single format per request: when a body carries the prompt fields of more than one provider, all of them are evaluated.
 
 ### MCP (`protocol: "mcp"`)
 
